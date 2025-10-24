@@ -1,0 +1,231 @@
+import sqlite3
+from flask import Flask, g, jsonify, request, render_template
+from flask_cors import CORS
+from datetime import datetime
+import threading
+
+DB_PATH = "trains.db"
+LOCK = threading.Lock()
+
+app = Flask(__name__, template_folder="templates", static_folder="static")
+CORS(app)
+
+def get_db():
+    db = getattr(g, "_database", None)
+    if db is None:
+        db = g._database = sqlite3.connect(DB_PATH, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+    return db
+
+def init_db():
+    with app.app_context():
+        db = get_db()
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS trains (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            train_no TEXT NOT NULL,
+            name TEXT NOT NULL,
+            src TEXT NOT NULL,
+            dst TEXT NOT NULL,
+            total_seats INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS availability (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            train_id INTEGER NOT NULL,
+            travel_date TEXT NOT NULL,  -- ISO date yyyy-mm-dd
+            seats_available INTEGER NOT NULL,
+            UNIQUE(train_id, travel_date),
+            FOREIGN KEY(train_id) REFERENCES trains(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            train_id INTEGER NOT NULL,
+            travel_date TEXT NOT NULL,
+            passenger_name TEXT NOT NULL,
+            seats_booked INTEGER NOT NULL,
+            booking_time TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'CONFIRMED',
+            FOREIGN KEY(train_id) REFERENCES trains(id) ON DELETE CASCADE
+        );
+        """)
+        db.commit()
+        seed_trains_if_empty(db)
+
+def seed_trains_if_empty(db):
+    cur = db.execute("SELECT COUNT(1) as cnt FROM trains")
+    cnt = cur.fetchone()["cnt"]
+    if cnt == 0:
+        sample = [
+            ("12601","Karnataka Express","Bengaluru","Mumbai",200),
+            ("12345","Coastal Express","Chennai","Vishakhapatnam",150),
+            ("22010","Intercity Express","Hyderabad","Vijayawada",180),
+            ("14007","Northern Express","New Delhi","Amritsar",220)
+        ]
+        for t in sample:
+            db.execute(
+                "INSERT INTO trains (train_no, name, src, dst, total_seats) VALUES (?, ?, ?, ?, ?)",
+                t
+            )
+        db.commit()
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, "_database", None)
+    if db is not None:
+        db.close()
+
+
+# ---------- Utility ----------
+def ensure_availability_record(db, train_id, travel_date):
+    """
+    Ensure there's an availability row for (train_id, travel_date).
+    If not exists, create with seats = train.total_seats.
+    Returns the row after ensuring.
+    """
+    cur = db.execute("SELECT * FROM availability WHERE train_id = ? AND travel_date = ?", (train_id, travel_date))
+    row = cur.fetchone()
+    if row:
+        return row
+    # get train total seats
+    t = db.execute("SELECT total_seats FROM trains WHERE id = ?", (train_id,)).fetchone()
+    if not t:
+        return None
+    total = t["total_seats"]
+    db.execute("INSERT INTO availability (train_id, travel_date, seats_available) VALUES (?, ?, ?)",
+               (train_id, travel_date, total))
+    db.commit()
+    return db.execute("SELECT * FROM availability WHERE train_id = ? AND travel_date = ?", (train_id, travel_date)).fetchone()
+
+
+# ---------- Routes ----------
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/api/trains", methods=["GET"])
+def list_trains():
+    """
+    Optional query params:
+      src, dst, q
+    """
+    src = request.args.get("src", "").strip()
+    dst = request.args.get("dst", "").strip()
+    q = request.args.get("q", "").strip()
+    sql = "SELECT * FROM trains WHERE 1=1"
+    params = []
+    if src:
+        sql += " AND src LIKE ?"
+        params.append(f"%{src}%")
+    if dst:
+        sql += " AND dst LIKE ?"
+        params.append(f"%{dst}%")
+    if q:
+        sql += " AND (name LIKE ? OR train_no LIKE ?)"
+        params.extend([f"%{q}%", f"%{q}%"])
+    sql += " ORDER BY train_no"
+    rows = get_db().execute(sql, params).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.route("/api/availability", methods=["GET"])
+def check_availability():
+    """
+    Query params:
+      train_id (required), date (yyyy-mm-dd) (required)
+    """
+    train_id = request.args.get("train_id", type=int)
+    travel_date = request.args.get("date", "").strip()
+    if not train_id or not travel_date:
+        return jsonify({"error":"train_id and date are required (yyyy-mm-dd)"}), 400
+    db = get_db()
+    row = ensure_availability_record(db, train_id, travel_date)
+    if not row:
+        return jsonify({"error":"train not found"}), 404
+    return jsonify({"train_id": train_id, "date": travel_date, "seats_available": row["seats_available"]})
+
+@app.route("/api/book", methods=["POST"])
+def book_ticket():
+    """
+    POST JSON:
+    {
+      "train_id": 1,
+      "date": "2025-10-25",
+      "passenger_name": "Alice",
+      "seats": 2
+    }
+    """
+    data = request.get_json()
+    required = ["train_id","date","passenger_name","seats"]
+    if not data or not all(k in data for k in required):
+        return jsonify({"error":"Missing fields: train_id, date, passenger_name, seats"}), 400
+    train_id = int(data["train_id"])
+    travel_date = data["date"].strip()
+    name = data["passenger_name"].strip()
+    seats = int(data["seats"])
+    if seats <= 0:
+        return jsonify({"error":"seats must be >= 1"}), 400
+
+    db = get_db()
+    with LOCK:
+        # ensure availability row exists
+        row = ensure_availability_record(db, train_id, travel_date)
+        if not row:
+            return jsonify({"error":"train not found"}), 404
+        available = int(row["seats_available"])
+        if seats > available:
+            return jsonify({"error":"Not enough seats available", "available": available}), 400
+        # reduce seats and create booking
+        new_avail = available - seats
+        db.execute("UPDATE availability SET seats_available = ? WHERE id = ?", (new_avail, row["id"]))
+        booking_time = datetime.utcnow().isoformat()
+        cur = db.execute(
+            "INSERT INTO bookings (train_id, travel_date, passenger_name, seats_booked, booking_time, status) VALUES (?, ?, ?, ?, ?, 'CONFIRMED')",
+            (train_id, travel_date, name, seats, booking_time)
+        )
+        db.commit()
+        booking_id = cur.lastrowid
+        booking = db.execute("SELECT b.id, b.train_id, t.train_no, t.name as train_name, b.travel_date, b.passenger_name, b.seats_booked, b.booking_time, b.status FROM bookings b JOIN trains t ON t.id = b.train_id WHERE b.id = ?", (booking_id,)).fetchone()
+        return jsonify(dict(booking)), 201
+
+@app.route("/api/bookings", methods=["GET"])
+def list_bookings():
+    """
+    Optional query params: passenger_name, date
+    """
+    name = request.args.get("passenger_name", "").strip()
+    travel_date = request.args.get("date", "").strip()
+    sql = "SELECT b.id, b.train_id, t.train_no, t.name as train_name, b.travel_date, b.passenger_name, b.seats_booked, b.booking_time, b.status FROM bookings b JOIN trains t ON t.id = b.train_id WHERE 1=1"
+    params = []
+    if name:
+        sql += " AND b.passenger_name LIKE ?"
+        params.append(f"%{name}%")
+    if travel_date:
+        sql += " AND b.travel_date = ?"
+        params.append(travel_date)
+    sql += " ORDER BY b.booking_time DESC"
+    rows = get_db().execute(sql, params).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.route("/api/bookings/<int:booking_id>/cancel", methods=["POST"])
+def cancel_booking(booking_id):
+    """
+    Cancels a booking and returns seats to availability.
+    """
+    db = get_db()
+    with LOCK:
+        b = db.execute("SELECT * FROM bookings WHERE id = ? AND status = 'CONFIRMED'", (booking_id,)).fetchone()
+        if not b:
+            return jsonify({"error":"Booking not found or not cancellable"}), 404
+        seats = b["seats_booked"]
+        train_id = b["train_id"]
+        travel_date = b["travel_date"]
+        # add seats back
+        avail = ensure_availability_record(db, train_id, travel_date)
+        new_avail = avail["seats_available"] + seats
+        db.execute("UPDATE availability SET seats_available = ? WHERE id = ?", (new_avail, avail["id"]))
+        db.execute("UPDATE bookings SET status = 'CANCELLED' WHERE id = ?", (booking_id,))
+        db.commit()
+        return jsonify({"cancelled": booking_id, "seats_returned": seats})
+
+if __name__ == "__main__":
+    init_db()
+    app.run(debug=True)
